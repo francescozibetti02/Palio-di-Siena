@@ -199,7 +199,8 @@ body{font-family:var(--fs)}
 }
 .hdr-title{
   font-family:var(--fn);font-size:15px;font-weight:700;
-  color:var(--ocra);letter-spacing:.4px
+  color:var(--ocra);letter-spacing:.4px;
+  display:none   /* titolo nascosto: al centro dell'header resta solo il simbolo ✦ */
 }
 .hdr-right{
   font-family:var(--fn);font-size:10px;color:var(--ocra-l);text-align:right;line-height:1.4
@@ -1266,6 +1267,27 @@ function applicaEvoluzioneFantiniPalio(classificaContrade, coppie, escludiContra
     else if(posizione >= 4) applicaVariazioneStatFantino(nomeFantino, -1);
     // 2° e 3° posto: nessuna variazione
   });
+}
+
+/* Finale delle corse in provincia: il fantino che la vince guadagna +1 Bravura
+   (solo Bravura, l'Esperienza non cambia). Vale per i fantini del database;
+   il fantino-giocatore (flag "giocatore") è escluso perché il suo +1 Bravura
+   è già gestito a parte in Carriera Fantino. Valore massimo 5.
+   risultato = classifica ordinata della finale (il primo è il vincitore). */
+function applicaBonusBravuraVincitoreFinaleProvincia(risultato){
+  if(!S || !risultato || !risultato.length) return;
+  const vincitore = risultato[0];
+  if(!vincitore || vincitore.giocatore || !vincitore.fantino) return;
+  const nome = vincitore.fantino.nome;
+  if(!nome || nome === 'Tu') return;
+  if(typeof FANTINI_DB === 'undefined' || !FANTINI_DB.find(x => x.nome === nome)) return;
+  if(!S.fantiniStats) S.fantiniStats = inizializzaFantiniStats();
+  if(!S.fantiniStats[nome]){
+    const base = FANTINI_DB.find(x => x.nome === nome);
+    S.fantiniStats[nome] = { bravura: base?.bravura ?? 3, esperienza: base?.esperienza ?? 3 };
+  }
+  const st = S.fantiniStats[nome];
+  st.bravura = Math.max(1, Math.min(5, (st.bravura ?? 3) + 1));
 }
 
 /* ═══════════════════════════════════════════════
@@ -9172,6 +9194,8 @@ function disputaFinale(){
   corsa.finale.risultato = simulaGara(corsa.finale.coppie, pista);
   corsa.finale.completata = true;
   registraScoreGara(corsa.finale.risultato, false);
+  // Il fantino che vince la finale guadagna +1 Bravura
+  applicaBonusBravuraVincitoreFinaleProvincia(corsa.finale.risultato);
   // Guardare le corse in provincia fa crescere l'intesa con il fantino vincitore della finale
   const esitoIntesa = applicaBonusIntesaFinaleProvinciaCapitano(corsa);
   verificaObiettivi();
@@ -9518,9 +9542,7 @@ function iniziaCarreraFantinoNuovo(){
   if(!_slotCorrente){ mostraPopupErrore('Errore','Nessuno slot selezionato. Riprova.'); return; }
 
   // Intesa iniziale casuale (0–100) con ognuna delle 17 contrade
-  const intesaContradeIniziale = {};
-  CONTRADE.forEach(c=>{ intesaContradeIniziale[c.nome] = Math.floor(Math.random()*101); });
-  normalizzaRivalitaIntesaContrade(intesaContradeIniziale);
+  const intesaContradeIniziale = generaIntesaContradeInizialeFantino();
 
   // Amicizia iniziale casuale (0–100) con ognuno dei fantini rivali del database
   const amiciziaFantiniIniziale = {};
@@ -9715,9 +9737,7 @@ function iniziaCarreraFantinoEsistente(idx){
   const nome = fan.soprannome || fan.nome || 'Sconosciuto';
 
   // Intesa iniziale casuale (0–100) con ognuna delle 17 contrade
-  const intesaContradeIniziale = {};
-  CONTRADE.forEach(c=>{ intesaContradeIniziale[c.nome] = Math.floor(Math.random()*101); });
-  normalizzaRivalitaIntesaContrade(intesaContradeIniziale);
+  const intesaContradeIniziale = generaIntesaContradeInizialeFantino();
 
   // Amicizia iniziale casuale (0–100) con ognuno dei fantini rivali del database (esclude se stesso)
   const amiciziaFantiniIniziale = {};
@@ -10247,6 +10267,31 @@ function normalizzaRivalitaIntesaContrade(oggettoIntesa){
   });
 }
 
+/* Intesa di partenza con le contrade (Carriera Fantino): tutte le contrade partono con
+   un valore casuale da 0 a 75, tranne 1 o 2 contrade (scelte a caso) con cui il fantino
+   parte con un'intesa superiore a 75 (76-100). Se sono due, non sono mai rivali tra loro,
+   così la regola di rivalità (85+ azzera la rivale) non può annullare l'una con l'altra. */
+function generaIntesaContradeInizialeFantino(){
+  const intesa = {};
+  CONTRADE.forEach(c=>{ intesa[c.nome] = Math.floor(Math.random()*76); });   // 0-75
+  const sonoRivali = (a, b) => {
+    const ra = RAPPORTI_INTESA_FANTINO[a], rb = RAPPORTI_INTESA_FANTINO[b];
+    return !!((ra && ra.rivali.includes(b)) || (rb && rb.rivali.includes(a)));
+  };
+  const nomi = CONTRADE.map(c=>c.nome);
+  const prima = nomi[Math.floor(Math.random()*nomi.length)];
+  intesa[prima] = 76 + Math.floor(Math.random()*25);                          // 76-100
+  if(Math.random() < 0.5){
+    const candidate = nomi.filter(n => n !== prima && !sonoRivali(n, prima));
+    if(candidate.length){
+      const seconda = candidate[Math.floor(Math.random()*candidate.length)];
+      intesa[seconda] = 76 + Math.floor(Math.random()*25);
+    }
+  }
+  normalizzaRivalitaIntesaContrade(intesa);
+  return intesa;
+}
+
 /* Restituisce l'elenco delle contrade che, avendo intesa >=85 con il giocatore,
    bloccano l'aumento dell'intesa con nomeContrada perché ne è storicamente rivale. */
 function contradeCheBloccanoIntesa(nomeContrada){
@@ -10384,12 +10429,33 @@ function eseguiAccordoContradaFantino(nomeContrada){
 
 /* ═══════════════════════════════════════════════
    MINIGIOCO "INCONTRA" — Forza 4 contro il gioco
-   Griglia 7 colonne × 6 righe. Giocatore = 🔴, gioco (IA) = 🟡.
+   Griglia 7 colonne × 6 righe. Giocatore e gioco (IA) usano i colori della contrada sfidata.
    Vittoria → intesa +15. Sconfitta (o pareggio) → intesa −15.
    Disponibile gratis, massimo 1 volta al mese per contrada/giornata.
 ═══════════════════════════════════════════════ */
 const F4_COLONNE = 7;
 const F4_RIGHE = 6;
+
+/* Colori dei pallini del minigioco in base alla contrada: [colore 1 = giocatore, colore 2 = contrada] */
+const F4_COLORI = {
+  giallo:'#F2C21B', blu:'#1F4FBF', verde:'#2E8B3E', rosso:'#D62828', nero:'#1B1B1B',
+  bianco:'#F7F7F2', arancio:'#F28A1E', azzurro:'#4FB6E8', bordeaux:'#7A1F3D'
+};
+const F4_COLORI_CONTRADE = {
+  'Aquila':['giallo','blu'],       'Bruco':['giallo','verde'],      'Chiocciola':['giallo','rosso'],
+  'Civetta':['rosso','nero'],      'Drago':['rosso','verde'],       'Giraffa':['bianco','rosso'],
+  'Istrice':['rosso','blu'],       'Leocorno':['arancio','bianco'], 'Lupa':['bianco','nero'],
+  'Nicchio':['blu','rosso'],       'Oca':['bianco','verde'],        'Onda':['bianco','azzurro'],
+  'Pantera':['blu','rosso'],       'Selva':['arancio','verde'],     'Tartuca':['giallo','blu'],
+  'Torre':['bordeaux','blu'],      'Valdimontone':['giallo','rosso']
+};
+function coloriForza4(nomeContrada){
+  const c = F4_COLORI_CONTRADE[nomeContrada] || ['rosso','giallo'];
+  return { p: F4_COLORI[c[0]], c: F4_COLORI[c[1]] };
+}
+function pallinoForza4(colore, dim){
+  return `<div style="width:${dim};height:${dim};border-radius:50%;background:radial-gradient(circle at 35% 30%, rgba(255,255,255,.35), rgba(255,255,255,0) 45%), ${colore};border:1px solid rgba(0,0,0,.55);box-shadow:inset 0 -2px 3px rgba(0,0,0,.25);flex-shrink:0"></div>`;
+}
 
 function avviaIncontroContrada(nomeContrada){
   if(!S) return;
@@ -10419,47 +10485,56 @@ function avviaIncontroContrada(nomeContrada){
 function renderIncontroContrada(){
   if(!S || !window._forza4State) return;
   const st = window._forza4State;
+  const col = coloriForza4(st.nomeContrada);
+  const cd = (typeof CONTRADE !== 'undefined') ? CONTRADE.find(x => x.nome === st.nomeContrada) : null;
+  const cliccabile = !st.finita && st.turno==='P';
 
-  // Costruisce la griglia visuale, riga più alta in cima
-  let righeHtml = '';
-  for(let riga=F4_RIGHE-1; riga>=0; riga--){
-    let celleHtml = '';
-    for(let col=0; col<F4_COLONNE; col++){
-      const cella = st.griglia[col][riga];
-      const simbolo = cella==='P' ? '🔴' : cella==='C' ? '🟡' : '';
-      celleHtml += `<div style="width:12.6%;aspect-ratio:1;border-radius:50%;background:rgba(255,255,255,.06);border:1px solid rgba(200,153,30,.18);display:flex;align-items:center;justify-content:center;font-size:13px">${simbolo}</div>`;
+  // Griglia: ogni colonna è un blocco cliccabile; si disegna dall'alto verso il basso
+  let colonneHtml = '';
+  for(let c=0; c<F4_COLONNE; c++){
+    const piena = st.griglia[c].length >= F4_RIGHE;
+    const attiva = cliccabile && !piena;
+    let celle = '';
+    for(let riga=F4_RIGHE-1; riga>=0; riga--){
+      const cella = st.griglia[c][riga];
+      const pezzo = cella==='P' ? pallinoForza4(col.p,'82%') : cella==='C' ? pallinoForza4(col.c,'82%') : '';
+      celle += `<div style="width:100%;aspect-ratio:1;border-radius:50%;background:#FBF4DC;border:2px solid #C8991E;box-shadow:inset 0 1px 3px rgba(120,90,20,.25);display:flex;align-items:center;justify-content:center;box-sizing:border-box">${pezzo}</div>`;
     }
-    righeHtml += `<div style="display:flex;gap:2px;margin-bottom:2px">${celleHtml}</div>`;
+    colonneHtml += `<div ${attiva?`onclick="giocaColonnaForza4(${c})"`:''} style="flex:1;display:flex;flex-direction:column;gap:3px;cursor:${attiva?'pointer':'default'};-webkit-tap-highlight-color:transparent">${celle}</div>`;
   }
-
-  const colonnePieneHtml = Array.from({length:F4_COLONNE}, (_,col)=>{
-    const piena = st.griglia[col].length >= F4_RIGHE;
-    const disabilitato = piena || st.finita || st.turno!=='P';
-    return `<button onclick="giocaColonnaForza4(${col})" ${disabilitato?'disabled':''}
-      style="flex:1;height:24px;border-radius:5px;background:rgba(200,153,30,.08);border:1px solid rgba(200,153,30,.25);cursor:pointer;color:var(--ocra-l);font-size:12px;opacity:${disabilitato?'.3':'1'}">▼</button>`;
-  }).join('');
 
   let messaggio;
   if(st.finita){
-    messaggio = st.vincitore==='P' ? '🔴 Hai vinto!' : st.vincitore==='C' ? '🟡 Hai perso.' : 'Pareggio.';
+    messaggio = st.vincitore==='P' ? 'Hai vinto!' : st.vincitore==='C' ? 'Hai perso.' : 'Pareggio.';
   } else {
-    messaggio = st.turno==='P' ? 'Tocca a te: scegli una colonna.' : "Il rivale sta pensando...";
+    messaggio = st.turno==='P' ? 'Tocca a te: tocca una colonna.' : "Il rivale sta pensando...";
   }
 
+  // Stemma della contrada sotto la legenda, largo quanto la griglia, opacità 75%
+  const stemmaSotto = cd
+    ? `<img src="${IMG_BASE}${cd.img}" alt="${st.nomeContrada}" style="display:block;width:100%;height:auto;margin-top:14px;opacity:.75;pointer-events:none;object-fit:contain" onerror="this.style.display='none'">`
+    : '';
+
   setMain(`
-  <div>
-    <div class="hdr">
-      <button class="hdr-back" onclick="annullaIncontroContrada()">‹</button>
-      <span class="hdr-title">Incontro · ${st.nomeContrada}</span>
-      <span class="hdr-right" style="font-size:10px">💰 ${S.oro}</span>
-    </div>
-    <div class="pad fade-in">
-      <div class="screen-title" style="margin-top:8px">🎲 Forza 4</div>
-      <div class="screen-sub">${messaggio}</div>
-      <div class="card" style="padding:10px">
-        <div style="max-width:240px;margin:0 auto">
-          <div style="display:flex;gap:2px;margin-bottom:5px">${colonnePieneHtml}</div>
-          ${righeHtml}
+  <div style="position:relative;min-height:100vh;overflow:hidden">
+    <div style="position:relative;z-index:1">
+      <div class="hdr">
+        <button class="hdr-back" onclick="annullaIncontroContrada()">‹</button>
+        <span class="hdr-title">Incontro · ${st.nomeContrada}</span>
+        <span class="hdr-right" style="font-size:10px">💰 ${S.oro}</span>
+      </div>
+      <div class="pad fade-in">
+        <div class="screen-title" style="margin-top:8px">🎲 Forza 4</div>
+        <div class="screen-sub">${messaggio}</div>
+        <div class="card" style="padding:10px;background:none;border:none;overflow:visible">
+          <div style="max-width:300px;margin:0 auto">
+            <div style="display:flex;gap:3px">${colonneHtml}</div>
+            <div style="display:flex;justify-content:center;align-items:center;gap:22px;margin-top:12px;font-family:var(--fn);font-size:12px;color:var(--ocra-l)">
+              <div style="display:flex;align-items:center;gap:7px">${pallinoForza4(col.p,'18px')}<span>Tu</span></div>
+              <div style="display:flex;align-items:center;gap:7px">${pallinoForza4(col.c,'18px')}<span>${st.nomeContrada}</span></div>
+            </div>
+            ${stemmaSotto}
+          </div>
         </div>
       </div>
     </div>
@@ -11923,6 +11998,8 @@ function disputaFinaleFantino(bonusVelocitaMossaGiocatore){
   corsa.finale.completata = true;
   registraScoreGara(corsa.finale.risultato, false);
   registraScoreCavalloFantino(corsa.finale.risultato, false);
+  // Il fantino (non giocatore) che vince la finale guadagna +1 Bravura
+  applicaBonusBravuraVincitoreFinaleProvincia(corsa.finale.risultato);
 
   const posizioneGiocatore = corsa.finale.risultato.findIndex(r=>r.giocatore);
   if(posizioneGiocatore >= 0 && posizioneGiocatore < PREMIO_FINALE.length){
