@@ -4664,6 +4664,7 @@ function disegnaFramePalio() {
     if (ev && !ev.avviato && !ev.saltato && st.fase === 'fine') ev.saltato = true;   // corsa già finita senza che il cavallo sia passato dal punto: niente caduta
     if (ev && !ev.avviato && !ev.saltato && cum >= ev.soglia) {
       ev.avviato = true; ev.t0 = tNow;
+      ev.tAvvio = st.tempoAnim; ev.progAvvio = cum;   // istante simulato e progresso al momento della caduta
       const v0 = v.v * st.Lpx;
       if (ev.tipo === 'scosso') ev.caduta = creaCadutaFantino(nc, v0);
       else { ev.caduta = creaCadutaCavallo(nc, v0); ev.x0 = posXY[nc].x; ev.y0 = posXY[nc].y; ev.ang0 = ang[nc]; ev.fase0 = fasi[nc]; ev.v0 = v0; }
@@ -4735,7 +4736,9 @@ function disegnaFramePalio() {
       const t = tNow - ev.t0, pc = parametriCadutaCavallo(nc);
       const dur = Math.max(0.5*pc.tInc + pc.tCad + 3/pc.kH, pc.tSep + pc.tFly + 4/pc.k2);
       const FADE = 0.8;
-      if (t > dur + FADE) { st.nascosti[nc] = true; return; }            // non si vede più nella simulazione grafica
+      // Esce di scena a fine animazione di caduta; se la corsa finisce prima (la caduta avviene ora
+      // a velocità piena, quindi anche vicino al traguardo) sparisce comunque: non resta sulla pista.
+      if (t > dur + FADE || st.fase === 'fine') { st.nascosti[nc] = true; return; }
       const x = ev.x0 + Math.cos(ev.ang0) * ev.v0 * t, y = ev.y0 + Math.sin(ev.ang0) * ev.v0 * t;
       ctx.save();
       if (t > dur) ctx.globalAlpha = Math.max(0, 1 - (t - dur) / FADE);
@@ -4908,6 +4911,38 @@ window.avviaSimulazionePalio = function() {
     }
     st.pendenza[nc] = m;
   });
+
+  /* CADUTE: traiettoria "prima della caduta".
+     I tempi ufficiali di fine giro di chi cade (fantino o cavallo+fantino) lo mettono in coda già
+     al traguardo del giro in cui cade: seguirli alla lettera lo farebbe rallentare per tutto il giro
+     PRIMA di cadere. Per ogni contrada con una caduta pianificata si costruisce quindi una seconda
+     traiettoria (checkpointV) che dal giro della caduta in poi mantiene il passo del giro precedente
+     (o, se cade nel primo giro, il passo del gruppo di testa). Fino al punto della caduta la contrada
+     segue questa traiettoria (velocità normale: se è prima cade da prima); dopo la caduta segue
+     quella ufficiale (cavallo scosso) oppure si ferma (cavallo caduto) e gli altri la superano. */
+  st.checkpointV = {}; st.pendenzaV = {};
+  Object.keys(st.eventi || {}).forEach(nc => {
+    const ev = st.eventi[nc];
+    if (!ev || !st.checkpoint[nc]) return;
+    const G = Math.max(0, Math.min(st.totalGiri - 1, Math.floor(ev.soglia)));
+    const cpV = st.checkpoint[nc].slice(0, G + 1);          // invariato fino a fine giro G-1
+    let durata;
+    if (G > 0) durata = cpV[G] - cpV[G - 1];
+    else {
+      const altri = st.contrade.filter(x => x !== nc).map(x => st.checkpoint[x][1]);
+      durata = (altri.length ? Math.min(...altri) : lapRef[0]) + PASSO_POS * lapRef[0] * 3;
+    }
+    durata = Math.max(durata, 1e-6);
+    for (let k = G + 1; k <= st.totalGiri; k++) cpV.push(cpV[k - 1] + durata);
+    const n = cpV.length, h = [], d = [], m = new Array(n);
+    for (let k = 0; k < n - 1; k++) { h.push(cpV[k+1] - cpV[k]); d.push(1 / h[k]); }
+    m[0] = d[0]; m[n-1] = d[n-2];
+    for (let k = 1; k < n - 1; k++) {
+      const w1 = 2*h[k] + h[k-1], w2 = h[k] + 2*h[k-1];
+      m[k] = (w1 + w2) / (w1 / d[k-1] + w2 / d[k]);
+    }
+    st.checkpointV[nc] = cpV; st.pendenzaV[nc] = m;
+  });
   const tMin = Math.min(...st.contrade.map(nc => st.checkpoint[nc][st.totalGiri]));
   st.msSimPerMsReale = tMin / DURATA_CORSA_MS;   // il primo taglia il traguardo dopo ~DURATA_CORSA_MS ms reali
   st.tMin = tMin;
@@ -4930,8 +4965,8 @@ window.avviaSimulazionePalio = function() {
     }
   });
 
-  function progressoDaTempo(st, nc, t) {
-    const cp = st.checkpoint[nc];
+  function progressoDaTempo(st, nc, t, virtuale) {
+    const cp = virtuale ? st.checkpointV[nc] : st.checkpoint[nc];
     let prog;
     if (t >= cp[cp.length - 1]) {
       // Arrivato: si ferma al traguardo, con un micro-scarto che rispetta l'ordine d'arrivo ufficiale
@@ -4943,7 +4978,7 @@ window.avviaSimulazionePalio = function() {
       while (g < cp.length - 2 && t >= cp[g + 1]) g++;
       const hh = cp[g + 1] - cp[g];
       const u = (t - cp[g]) / hh;
-      const m = st.pendenza[nc];
+      const m = virtuale ? st.pendenzaV[nc] : st.pendenza[nc];
       const u2 = u*u, u3 = u2*u;
       const base = (2*u3 - 3*u2 + 1) * g + (u3 - 2*u2 + u) * hh * m[g]
                  + (-2*u3 + 3*u2) * (g + 1) + (u3 - u2) * hh * m[g + 1];
@@ -4974,7 +5009,30 @@ window.avviaSimulazionePalio = function() {
     const grezzo = {};
     let progressoLeader = 0;
     s.contrade.forEach(nc => {
-      grezzo[nc] = progressoDaTempo(s, nc, s.tempoAnim);
+      const evC = s.eventi && s.eventi[nc];
+      if (evC && s.checkpointV && s.checkpointV[nc]) {
+        if (!evC.avviato) {
+          // prima della caduta: passo normale (traiettoria "virtuale")
+          grezzo[nc] = progressoDaTempo(s, nc, s.tempoAnim, true);
+        } else {
+          if (evC.gAvvio === undefined) {
+            const tA = (evC.tAvvio !== undefined) ? evC.tAvvio : s.tempoAnim;
+            evC.gAvvio = progressoDaTempo(s, nc, tA, true);
+            evC.pofAvvio = progressoDaTempo(s, nc, tA, false);
+          }
+          if (evC.tipo === 'cavallo') {
+            grezzo[nc] = evC.gAvvio;                  // cavallo caduto: resta dov'è, gli altri lo superano
+          } else {
+            // fantino caduto: il cavallo prosegue scosso col passo ufficiale, raccordato al punto della caduta
+            const pof = progressoDaTempo(s, nc, s.tempoAnim, false);
+            const den = s.totalGiri - evC.pofAvvio;
+            const scala = den > 1e-6 ? Math.max(0, (s.totalGiri - evC.gAvvio) / den) : 0;
+            grezzo[nc] = evC.gAvvio + Math.max(0, pof - evC.pofAvvio) * scala;
+          }
+        }
+      } else {
+        grezzo[nc] = progressoDaTempo(s, nc, s.tempoAnim);
+      }
       if (grezzo[nc] > progressoLeader) progressoLeader = grezzo[nc];
     });
 
@@ -4987,6 +5045,8 @@ window.avviaSimulazionePalio = function() {
       const d = progressoLeader - grezzo[nc];
       const dEff = d <= SOGLIA ? d : SOGLIA + MAX_EXTRA * (1 - Math.exp(-(d - SOGLIA) / MAX_EXTRA));
       s.progresso[nc] = progressoLeader - dEff;
+      const evF = s.eventi && s.eventi[nc];
+      if (evF && evF.avviato && evF.tipo === 'cavallo' && evF.progAvvio !== undefined) s.progresso[nc] = evF.progAvvio;   // cavallo caduto: fermo nel punto della caduta
     });
 
     // Giro corrente (per etichetta): basato sul leader
@@ -5194,6 +5254,32 @@ function mostraGiroCorsa(tipoPalio, nuovoGiro) {
   renderCorsaPalio(tipoPalio);
 }
 
+/* Numero minimo di cavalli che devono partecipare alla Tratta (10 per il lotto + margine di voto). */
+const N_CAVALLI_TRATTA_MIN = 12;
+
+/* Seleziona i cavalli della Tratta (usata sia dalla Carriera Capitano sia dalla Carriera Fantino).
+   - Ammessi: i cavalli con almeno 2 corse in provincia nell'anno.
+   - Protezione: se gli ammessi sono meno di N_CAVALLI_TRATTA_MIN, vengono aggiunti dal database
+     SOLO i cavalli mancanti (a caso tra quelli non ancora ammessi), senza toccare gli ammessi.
+   - modalitaSegreta: se gli ammessi sono meno di 5 (province quasi non giocate) le statistiche
+     delle corse in provincia non vengono mostrate. */
+function selezionaCavalliTratta() {
+  const score = S.scoreCavalliAnno || {};
+  const ammessi = CAVALLI_DB.filter(c => (score[c.nome]?.corse || 0) >= 2);
+  const modalitaSegreta = ammessi.length < 5;
+  const mancanti = Math.max(0, Math.min(N_CAVALLI_TRATTA_MIN, CAVALLI_DB.length) - ammessi.length);
+  let aggiunti = [];
+  if (mancanti > 0) {
+    const riserva = CAVALLI_DB.filter(c => !ammessi.some(a => a.nome === c.nome));
+    for (let i = riserva.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [riserva[i], riserva[j]] = [riserva[j], riserva[i]];
+    }
+    aggiunti = riserva.slice(0, mancanti);
+  }
+  return { cavalli: ammessi.concat(aggiunti), modalitaSegreta, nAggiunti: aggiunti.length };
+}
+
 function preparaTrattaPalio(tipoPalio) {
   /* Ritorna l'oggetto tratta già preparato (se esiste) o lo genera e lo salva */
   const datiPalio = tipoPalio === 'luglio' ? S.palioLuglioAnno : S.palioAgostoAnno;
@@ -5201,23 +5287,12 @@ function preparaTrattaPalio(tipoPalio) {
 
   if (typeof CAVALLI_DB === 'undefined' || typeof FANTINI_DB === 'undefined') return null;
 
-  /* 1. Determina i cavalli ammessi */
-  const score = S.scoreCavalliAnno || {};
-  let cavalliAmmessi = CAVALLI_DB.filter(c => (score[c.nome]?.corse || 0) >= 2);
-
-  /* 2. Se meno di 5 cavalli hanno le corse (giocatore non ha giocato le province),
-        si usano 12 cavalli casuali senza mostrare le statistiche individuali */
-  let modalitaSegreta = false;
-  if (cavalliAmmessi.length < 5) {
-    modalitaSegreta = true;
-    // Prendi 12 casuali dal db (o tutti se meno di 12)
-    const copia = CAVALLI_DB.slice();
-    for (let i = copia.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copia[i], copia[j]] = [copia[j], copia[i]];
-    }
-    cavalliAmmessi = copia.slice(0, Math.min(12, copia.length));
-  }
+  /* 1. Determina i cavalli della Tratta: ammessi (>= 2 corse in provincia) +
+        eventuale integrazione dal database fino a N_CAVALLI_TRATTA_MIN */
+  const sel = selezionaCavalliTratta();
+  let cavalliAmmessi = sel.cavalli;
+  const modalitaSegreta = sel.modalitaSegreta;
+  const nCavalliAggiunti = sel.nAggiunti;
 
   /* 2b. Carriera Fantino: i cavalli di proprietà del giocatore partecipano alla Tratta
          con le statistiche allenate della stalla (non con quelle base del database) */
@@ -5282,6 +5357,7 @@ function preparaTrattaPalio(tipoPalio) {
   const tratta = {
     modalitaSegreta,
     nCavalliAmmessi: nCavalli,
+    nCavalliAggiunti,
     miniGare,
     garaCorrente: 0,    // indice della prossima gara da disputare
     tutteComplete: false
@@ -5386,7 +5462,7 @@ function renderTrattaPalio(tipoPalio) {
         <div style="font-family:var(--fn);font-size:12px;color:var(--perg2);line-height:1.8">
           ${tratta.modalitaSegreta
             ? `Sono stati selezionati <strong style="color:var(--ocra)">${tratta.nCavalliAmmessi} cavalli</strong> per questa Tratta. Le prove vengono disputate su pista senese (3 giri) con prove da 5-6 cavalli.`
-            : `<strong style="color:var(--ocra)">${tratta.nCavalliAmmessi} cavalli</strong> hanno superato la selezione con almeno 2 corse in provincia. Vengono ora divisi in <strong style="color:var(--ocra)">${tratta.miniGare.length} prove</strong> da 5-6 cavalli sulla pista senese (3 giri con le due curve a 90°).`
+            : `<strong style="color:var(--ocra)">${tratta.nCavalliAmmessi - (tratta.nCavalliAggiunti||0)} cavalli</strong> hanno superato la selezione con almeno 2 corse in provincia.${tratta.nCavalliAggiunti ? ` Per arrivare a ${tratta.nCavalliAmmessi} ne ${tratta.nCavalliAggiunti===1?'è stato aggiunto 1 preso':'sono stati aggiunti '+tratta.nCavalliAggiunti+' presi'} dall\'elenco dei cavalli disponibili.` : ''} Vengono ora divisi in <strong style="color:var(--ocra)">${tratta.miniGare.length} prove</strong> da 5-6 cavalli sulla pista senese (3 giri con le due curve a 90°).`
           }
         </div>
       </div>
@@ -10498,7 +10574,7 @@ function renderIncontroContrada(){
     for(let riga=F4_RIGHE-1; riga>=0; riga--){
       const cella = st.griglia[c][riga];
       const pezzo = cella==='P' ? pallinoForza4(col.p,'82%') : cella==='C' ? pallinoForza4(col.c,'82%') : '';
-      celle += `<div style="width:100%;aspect-ratio:1;border-radius:50%;background:#FBF4DC;border:2px solid #C8991E;box-shadow:inset 0 1px 3px rgba(120,90,20,.25);display:flex;align-items:center;justify-content:center;box-sizing:border-box">${pezzo}</div>`;
+      celle += `<div style="width:100%;aspect-ratio:1;border-radius:50%;background:rgba(251,244,220,.5);border:2px solid #C8991E;box-shadow:inset 0 1px 3px rgba(120,90,20,.25);display:flex;align-items:center;justify-content:center;box-sizing:border-box">${pezzo}</div>`;
     }
     colonneHtml += `<div ${attiva?`onclick="giocaColonnaForza4(${c})"`:''} style="flex:1;display:flex;flex-direction:column;gap:3px;cursor:${attiva?'pointer':'default'};-webkit-tap-highlight-color:transparent">${celle}</div>`;
   }
@@ -12132,16 +12208,13 @@ function preparaTrattaPalioFantino(tipoPalio){
 
   if(typeof CAVALLI_DB === 'undefined' || typeof FANTINI_DB === 'undefined') return null;
 
-  // 1. Cavalli ammessi: almeno 2 corse in provincia nell'anno (il conteggio include
-  //    già i cavalli posseduti dal giocatore, registrati in S.scoreCavalliAnno)
-  const score = S.scoreCavalliAnno || {};
-  let cavalliAmmessi = CAVALLI_DB.filter(c => (score[c.nome]?.corse || 0) >= 2);
-
-  let modalitaSegreta = false;
-  if(cavalliAmmessi.length < 5){
-    modalitaSegreta = true;
-    cavalliAmmessi = _shuffleArrayFan(CAVALLI_DB.slice()).slice(0, Math.min(12, CAVALLI_DB.length));
-  }
+  // 1. Cavalli della Tratta: almeno 2 corse in provincia nell'anno (il conteggio include
+  //    già i cavalli posseduti dal giocatore) + eventuale integrazione dal database
+  //    fino a N_CAVALLI_TRATTA_MIN (si aggiungono solo i cavalli mancanti)
+  const sel = selezionaCavalliTratta();
+  let cavalliAmmessi = sel.cavalli;
+  const modalitaSegreta = sel.modalitaSegreta;
+  const nCavalliAggiunti = sel.nAggiunti;
 
   // 2. Divisione in batterie da 5-6 cavalli
   const shuffled = _shuffleArrayFan(cavalliAmmessi.slice());
@@ -12191,6 +12264,7 @@ function preparaTrattaPalioFantino(tipoPalio){
   const tratta = {
     modalitaSegreta,
     nCavalliAmmessi: nCavalli,
+    nCavalliAggiunti,
     miniGare,
     garaCorrente: 0,
     tutteComplete: false
@@ -12281,7 +12355,7 @@ function renderTrattaPalioFantino(tipoPalio){
         <div style="font-family:var(--fn);font-size:12px;color:var(--perg2);line-height:1.8">
           ${tratta.modalitaSegreta
             ? `Sono stati selezionati <strong style="color:var(--ocra)">${tratta.nCavalliAmmessi} cavalli</strong> per questa Tratta. Tu sei stato sorteggiato in una delle batterie: vinci la tua per guadagnare Fama, Bravura e oro.`
-            : `<strong style="color:var(--ocra)">${tratta.nCavalliAmmessi} cavalli</strong> hanno superato la selezione con almeno 2 corse in provincia. Vengono divisi in <strong style="color:var(--ocra)">${tratta.miniGare.length} batterie</strong> da 5-6 cavalli sulla pista senese. Tu sei stato sorteggiato in una di esse: se vinci, +5 Fama, +1 Bravura e 200 oro.`
+            : `<strong style="color:var(--ocra)">${tratta.nCavalliAmmessi - (tratta.nCavalliAggiunti||0)} cavalli</strong> hanno superato la selezione con almeno 2 corse in provincia.${tratta.nCavalliAggiunti ? ` Per arrivare a ${tratta.nCavalliAmmessi} ne ${tratta.nCavalliAggiunti===1?'è stato aggiunto 1 preso':'sono stati aggiunti '+tratta.nCavalliAggiunti+' presi'} dall\'elenco dei cavalli disponibili.` : ''} Vengono divisi in <strong style="color:var(--ocra)">${tratta.miniGare.length} batterie</strong> da 5-6 cavalli sulla pista senese. Tu sei stato sorteggiato in una di esse: se vinci, +5 Fama, +1 Bravura e 200 oro.`
           }
         </div>
       </div>
