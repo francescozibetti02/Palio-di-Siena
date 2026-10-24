@@ -1971,11 +1971,18 @@ function calcolaVincitorePalio(partecipanti, contradaGiocatore) {
    corse in provincia nell'anno corrente (S.scoreCavalliAnno); se le corse in
    provincia non sono state effettuate (nessun cavallo raggiunge questa soglia),
    il cavallo è casuale tra quelli del database esterno (CAVALLI_DB). */
-function estraiAccoppiataVincentePalioAssente() {
+function estraiAccoppiataVincentePalioAssente(nomeCavalloVincitore) {
   if (typeof CAVALLI_DB === 'undefined' || typeof FANTINI_DB === 'undefined') return null;
   if (!CAVALLI_DB.length || !FANTINI_DB.length) return null;
 
   const fantino = FANTINI_DB[Math.floor(Math.random() * FANTINI_DB.length)];
+
+  /* Se è noto il cavallo assegnato alla contrada vincitrice (Carriera Fantino), l'accoppiata
+     usa proprio quel cavallo, con un fantino a sorte. */
+  if (nomeCavalloVincitore) {
+    const cavalloAssegnato = CAVALLI_DB.find(c => c.nome === nomeCavalloVincitore);
+    if (cavalloAssegnato) return { cavallo: cavalloAssegnato, fantino };
+  }
 
   const score = (S && S.scoreCavalliAnno) ? S.scoreCavalliAnno : {};
   const cavalliQualificati = CAVALLI_DB.filter(c => (score[c.nome]?.corse || 0) >= 2);
@@ -11243,12 +11250,38 @@ function dotsStanchezza(val){
   return d;
 }
 
+/* Registra il cavallo che ha vinto il Palio (chiunque lo montasse e per qualsiasi contrada),
+   così la Stalla lo conta anche se la vittoria non è del giocatore e non finisce nell'Albo d'oro.
+   Idempotente: la chiave anno|mese|cavallo impedisce doppi conteggi. */
+function registraCavalloVincitorePalioFantino(datiPalio, contradaVincitrice, nomePalio){
+  if(!S || !datiPalio || !contradaVincitrice) return;
+  const assegnazioni = (datiPalio.assegnazione && datiPalio.assegnazione.assegnazioni) || {};
+  const cavallo = Object.keys(assegnazioni).find(cav => assegnazioni[cav] === contradaVincitrice);
+  if(!cavallo) return;
+  if(!S.storicoPaliiCavalli) S.storicoPaliiCavalli = [];
+  const giaPresente = S.storicoPaliiCavalli.some(v => v.anno === S.anno && v.mese === nomePalio && v.cavallo === cavallo);
+  if(!giaPresente){
+    S.storicoPaliiCavalli.push({ anno: S.anno, mese: nomePalio, cavallo: cavallo, contrada: contradaVincitrice });
+    salvaCorrente();
+  }
+}
+
+function paliiVintiCavallo(nome){
+  /* Unisce due fonti senza doppi conteggi (chiave anno|mese|cavallo):
+     · lo storico di tutti i Palii vinti dal cavallo, con qualunque fantino (registrato da ora in poi);
+     · l'Albo d'oro del giocatore, che copre anche le vittorie già presenti nei salvataggi esistenti. */
+  const chiavi = new Set();
+  (S.storicoPaliiCavalli || []).forEach(v => { if(v && v.cavallo === nome) chiavi.add(`${v.anno}|${v.mese}|${nome}`); });
+  (S.alboDoro || []).forEach(v => { if(v && v.tipo === 'fantino' && v.cavallo === nome) chiavi.add(`${v.anno}|${v.mese}|${nome}`); });
+  return chiavi.size;
+}
+
 function calcolaOffertaVenditaCavallo(nome){
   const st = statoVivoCavallo(nome);
   if(!st) return 0;
   const media = (st.velocita + st.accelerazione + st.tenuta_curva + st.resistenza) / 4;
   const finaliVinte = (S.scoreCavalliFantino && S.scoreCavalliFantino[nome] && S.scoreCavalliFantino[nome].finaliVinte) || 0;
-  const palioVinti = (S.palioVintiCavalli && S.palioVintiCavalli[nome]) || 0;
+  const palioVinti = paliiVintiCavallo(nome);
   const base = (media + finaliVinte + palioVinti) * 1000 - st.nervosismo * 100;
   const fattore = 0.8 + Math.random() * 0.4;
   return Math.max(0, Math.round(base * fattore));
@@ -11290,7 +11323,7 @@ function renderStalla(){
   const box = S.cavalliPosseduti.map(nome=>{
     const st = statoVivoCavallo(nome);
     const score = S.scoreCavalliFantino[nome] || {corse:0, batterieVinte:0, finaliVinte:0};
-    const palioVinti = S.palioVintiCavalli[nome] || 0;
+    const palioVinti = paliiVintiCavallo(nome);
     const stanco = st.stanchezza >= STANCHEZZA_MAX_CAVALLO;
     const giaAllenato = !!S.allenamentoMeseCavalli[nome];
     if(window._offerteVenditaStalla[nome] === undefined){
@@ -14522,8 +14555,11 @@ function renderVincitorePalioFantino(tipoPalio){
       datiPalio.vincitore = partecipanti.length ? partecipanti[Math.floor(Math.random()*partecipanti.length)] : null;
       salvaCorrente();
     }
+    registraCavalloVincitorePalioFantino(datiPalio, datiPalio.vincitore, nomePalio);
     if(!datiPalio.accoppiataVincente){
-      datiPalio.accoppiataVincente = estraiAccoppiataVincentePalioAssente();
+      const assegnazioniCase1 = (datiPalio.assegnazione && datiPalio.assegnazione.assegnazioni) || {};
+      const cavalloDellaContradaVincitrice = Object.keys(assegnazioniCase1).find(cav => assegnazioniCase1[cav] === datiPalio.vincitore) || null;
+      datiPalio.accoppiataVincente = estraiAccoppiataVincentePalioAssente(cavalloDellaContradaVincitrice);
       // Palio simulato: solo il fantino vincente ottiene +1 Bravura/+1 Esperienza.
       if (datiPalio.accoppiataVincente && datiPalio.accoppiataVincente.fantino) {
         applicaVariazioneStatFantino(datiPalio.accoppiataVincente.fantino.nome, +1);
@@ -14581,6 +14617,7 @@ function renderVincitorePalioFantino(tipoPalio){
   const vincitore = datiPalio.vincitoreFantino || classifica[0];
   const datiVincitore = CONTRADE.find(c => c.nome === vincitore);
   const giocatoreVince = vincitore === contradaGiocatore;
+  registraCavalloVincitorePalioFantino(datiPalio, vincitore, nomePalio);
   const piazzamento = classifica.findIndex(n => n === contradaGiocatore) + 1;
   const premioOro = piazzamento ? (PREMI_ORO_PALIO_FANTINO[piazzamento-1] || 0) : 0;
   const suiPodio = piazzamento >= 1 && piazzamento <= 3;
